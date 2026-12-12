@@ -4,6 +4,103 @@ import CryptoKit
 
 @MainActor
 final class MultilingualSpellingTests: XCTestCase {
+    private func optionalEnglishModel() throws -> EnglishNeuralModel? {
+        guard Bundle.main.url(forResource: "English", withExtension: "pte") != nil else { return nil }
+        return try EnglishNeuralModel(bundle: Bundle.main)
+    }
+
+    func testEnglishRankingAcrossPrefixesAndMissingLetters() throws {
+        let spelling = MultilingualSpelling()
+        let predictor = PredictionEngine(multilingual: true)
+        let model = try optionalEnglishModel()
+        let prompts = [
+            "Is there any mention", "I work for a company", "read about history", "I need a minute",
+            "I have a question", "can you please confirm", "thanks for your support", "sorry for the delay",
+            "you have a message", "where is the meeting", "my first computer", "I really wanted",
+            "it was a mistake", "would you like coffee", "it was a different", "I am learning",
+            "tell me about yourself", "it was almost", "can you remember", "there is a problem",
+            "I need another", "we have a solution", "send me your address", "I think we should",
+            "I will come tomorrow", "the report is ready", "this is important", "the order is complete",
+            "time for dinner", "that sounds great"
+        ]
+        for missingLetter in [false, true] {
+            var total = 0, dictionaryHits = 0, modelHits = 0
+            for prompt in prompts {
+                let word = TextRules.prefix(before: prompt)
+                let before = String(prompt.dropLast(word.count))
+                let positions = missingLetter ? [word.count - 2, word.count / 2] : Set([3, 4, word.count - 1]).sorted()
+                for position in positions {
+                    var token = word
+                    if missingLetter { token.remove(at: token.index(token.startIndex, offsetBy: position)) }
+                    else { token = String(word.prefix(position)) }
+                    // A missing repeated final letter already appears in the prefix sample.
+                    if missingLetter && word.hasPrefix(token) { continue }
+                    let language = spelling.writingLanguage(in: before + token)
+                    XCTAssertEqual(language, .english, prompt)
+                    let repairs = Array(spelling.manualCorrections(token, language: language).prefix(24))
+                    let completions = Array(spelling.completions(token, language: language).prefix(24))
+                    let modelWords = try model?.words(context: before, prefix: token, candidates: repairs + completions)
+                        .filter { spelling.isKnown($0) || repairs.contains($0) }
+                    func firstAlternative(_ neural: [String]) -> String? {
+                        let scores = spelling.rankingScores(completions + repairs + neural, language: language)
+                        return predictor.suggestions(context: before + token, completions: completions,
+                            corrections: repairs, neural: neural, writingLanguage: language,
+                            languageScores: scores, limit: 2).dropFirst().first
+                    }
+                    total += 1
+                    if firstAlternative([]) == word { dictionaryHits += 1 }
+                    if let modelWords, firstAlternative(modelWords) == word { modelHits += 1 }
+                }
+            }
+            print("RANKING missingLetter=\(missingLetter) total=\(total) dictionary=\(dictionaryHits) model=\(modelHits)")
+            XCTAssertGreaterThanOrEqual(dictionaryHits, missingLetter ? 45 : 55)
+            if model != nil { XCTAssertGreaterThanOrEqual(modelHits, missingLetter ? 50 : 60) }
+        }
+    }
+
+    func testBundledEnglishRanksWordsWithoutTheSystemChecker() {
+        let spelling = MultilingualSpelling(availableLanguages: [])
+        let language = spelling.writingLanguage(in: "Is there any mentin")
+        XCTAssertEqual(language, .english)
+        let scores = spelling.rankingScores(["mention", "mentindo"], language: language)
+        XCTAssertGreaterThan(scores["mention", default: 0], scores["mentindo", default: 0])
+        XCTAssertFalse(spelling.memberships("mention").contains(.english))
+        XCTAssertFalse(spelling.memberships("recieve").contains(.english))
+    }
+
+    func testPortugueseKeepsTheCompletionForTheSameInput() {
+        let spelling = MultilingualSpelling()
+        let predictor = PredictionEngine(multilingual: true)
+        let repairs = Array(spelling.manualCorrections("mentin", language: .portuguese).prefix(24))
+        let completions = Array(spelling.completions("mentin", language: .portuguese).prefix(24))
+        let words = predictor.suggestions(context: "ele esta mentin", completions: completions, corrections: repairs,
+            writingLanguage: .portuguese, languageScores: spelling.rankingScores(completions + repairs, language: .portuguese))
+        XCTAssertTrue(words.contains("mentindo"), words.description)
+    }
+
+    func testMissingLettersCompeteWithSplitsAndForeignCompletions() throws {
+        let spelling = MultilingualSpelling()
+        let predictor = PredictionEngine(multilingual: true)
+        let model = try optionalEnglishModel()
+        for (context, expected) in [("Is there any mentin", "mention"), ("read about histry", "history"),
+                                    ("I work for a copany", "company")] {
+            let token = TextRules.prefix(before: context)
+            let language = spelling.writingLanguage(in: context)
+            XCTAssertEqual(language, .english)
+            let repairs = Array(spelling.manualCorrections(token, language: language).prefix(24))
+            let completions = Array(spelling.completions(token, language: language).prefix(24))
+            XCTAssertTrue(repairs.contains(expected))
+            let modelWords = try model?.words(context: String(context.dropLast(token.count)), prefix: token,
+                                             candidates: repairs + completions)
+            for neural in [[], modelWords ?? [expected]] {
+                let words = predictor.suggestions(context: context, completions: completions, corrections: repairs,
+                    neural: neural, writingLanguage: language,
+                    languageScores: spelling.rankingScores(completions + repairs + neural, language: language), limit: 4)
+                XCTAssertEqual(Array(words.prefix(2)), [token, expected], "\(words), model \(neural), repairs \(repairs)")
+            }
+        }
+    }
+
     func testManualRepairsCoverMixedLanguagesAndMultipleEdits() {
         let spelling = MultilingualSpelling()
         let predictor = PredictionEngine(multilingual: true)

@@ -280,6 +280,74 @@ final class KeyboardInteractionTests: XCTestCase {
         XCTAssertEqual(controller.context, "we are seeing atuff ")
     }
 
+    func testKeyEdgeHelpsOnlyMatchingPhysicalSubstitutions() throws {
+        let plane = controller.plane
+        let candidates = ["bot", "cot", "vote", "boat", "to v"]
+        var hits = try [physicalHit("v", dx: -0.47), physicalHit("o"), physicalHit("t")]
+        func matches() -> Set<String> {
+            plane.nearbyCorrections(token: "vot", hits: hits, candidates: candidates)
+        }
+        XCTAssertEqual(matches(), ["cot"])
+        hits[0] = try physicalHit("v", dx: 0.47)
+        XCTAssertEqual(matches(), ["bot"])
+        hits[0] = KeyHit(key: "v", point: hits[0].point, frame: hits[0].frame, physical: false)
+        XCTAssertTrue(matches().isEmpty)
+        hits[0] = try physicalHit("v")
+        XCTAssertTrue(matches().isEmpty)
+        hits[0] = try physicalHit("v", dx: -0.47)
+        XCTAssertTrue(plane.nearbyCorrections(token: "vow", hits: hits, candidates: ["cow"]).isEmpty)
+        controller.view.frame.size.width = 320
+        controller.view.layoutIfNeeded()
+        XCTAssertTrue(matches().isEmpty)
+    }
+
+    func testTapNearCChangesTheFirstRepairOnlyWithPersonalization() async throws {
+        controller.demoText = "we need vorn"
+        controller.textDidChange(nil)
+        controller.view.layoutIfNeeded()
+        let baseline = try XCTUnwrap(controller.suggestionButtons.dropFirst().first?.currentTitle)
+        XCTAssertNotEqual(baseline, "corn")
+        for enabled in [true, false] {
+            controller.storage.learning = enabled
+            controller.demoText = "we need "
+            controller.textDidChange(nil)
+            for key in ["v", "o", "r", "n"] {
+                controller.type(try physicalHit(key, dx: key == "v" ? -0.47 : 0))
+            }
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in
+                controller.suggestionButtons.first?.currentTitle == "vorn"
+            }, object: nil)
+            await fulfillment(of: [ready], timeout: 3)
+            let words = controller.suggestionButtons.filter { !$0.isHidden }.compactMap { $0.currentTitle }
+            XCTAssertEqual(words.dropFirst().first, enabled ? "corn" : baseline, words.description)
+            XCTAssertEqual(controller.context, "we need vorn")
+        }
+    }
+
+    func testMissingLetterRepairStaysSecondAfterEnglishModelRefresh() async throws {
+        controller.view.frame.size.width = 320
+        controller.neuralService = NeuralPredictionService { _, _ in
+            FixedSuggestionModel(["mental", "meeting", "mention"])
+        }
+        controller.storage.neuralPrediction = true
+        controller.demoText = "Is there any mentin"
+        controller.textDidChange(nil)
+        func visibleWords() -> [String] {
+            controller.view.layoutIfNeeded()
+            return controller.suggestionButtons.filter { !$0.isHidden }.compactMap { $0.currentTitle }
+        }
+        XCTAssertEqual(Array(visibleWords().prefix(2)), ["mentin", "mention"])
+        let updated = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in
+            controller.neuralEngine == "Fixed suggestion test"
+        }, object: nil)
+        await fulfillment(of: [updated], timeout: 3)
+        XCTAssertEqual(Array(visibleWords().prefix(2)), ["mentin", "mention"])
+        let button = try XCTUnwrap(controller.suggestionButtons.first { !$0.isHidden && $0.currentTitle == "mention" })
+        button.sendActions(for: .touchDown)
+        button.sendActions(for: .touchUpInside)
+        XCTAssertEqual(controller.context, "Is there any mention ")
+    }
+
     func testScreenshotRepairsStayVisibleAndReplaceTheToken() async throws {
         for (context, expected) in [("Ek ken die chuck vleis. Dis cheaoer", "cheaper"),
                                     ("Klnk", "Klink"), ("Blckchan", "Blockchain")] {

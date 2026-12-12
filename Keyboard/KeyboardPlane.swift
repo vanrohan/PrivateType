@@ -712,6 +712,34 @@ final class KeyboardPlane: UIView {
         }
     }
 
+    func nearbyCorrections(token: String, hits: [KeyHit], candidates: [String]) -> Set<String> {
+        guard page == 0, !hits.isEmpty, hits.count == token.count, !candidates.isEmpty,
+              hits.map(\.key).joined() == token.lowercased(),
+              hits.allSatisfy({ hit in
+                  hit.physical && !hit.literal && bounds.contains(hit.point) &&
+                      keys.contains { $0.0 == hit.key && $0.1 == hit.frame }
+              }) else { return [] }
+
+        var matches = Set<String>()
+        for candidate in candidates where candidate.count == hits.count && TextRules.isWord(candidate) {
+            let letters = candidate.lowercased().map(String.init)
+            guard letters.count == hits.count else { continue }
+            let changes = hits.indices.filter { hits[$0].key != letters[$0] }
+            guard changes.count == 1, let index = changes.first,
+                  let frame = keys.first(where: { $0.0 == letters[index] })?.1 else { continue }
+            let hit = hits[index]
+            func cost(_ key: String, _ rect: CGRect) -> Double {
+                touchModel.score(key: key, x: Double((hit.point.x - rect.midX) / rect.width),
+                                 y: Double((hit.point.y - rect.midY) / rect.height))
+            }
+            // Only a tap near the boundary supports a different letter.
+            if cost(letters[index], frame) - cost(hit.key, hit.frame) < 2 {
+                matches.insert(candidate.lowercased())
+            }
+        }
+        return matches
+    }
+
     func train(original: String, replacement: String, hits: [KeyHit]) {
         guard page == 0, original.count == hits.count else { return }
         for assignment in TouchAlignment.assignments(original: original, replacement: replacement) {

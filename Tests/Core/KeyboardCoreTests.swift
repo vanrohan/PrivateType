@@ -40,6 +40,48 @@ final class KeyboardCoreTests: XCTestCase {
         XCTAssertEqual(TextRules.matchCase("use iPhone", to: "Useiphone"), "Use iPhone")
     }
 
+    func testCompletionAndSpellingUseTheSameModelOrderAcrossLanguages() {
+        let engine = PredictionEngine(multilingual: true)
+        let scores = ["coffee": 500, "coffers": 500, "caffe": 0, "co fe": 0]
+        for neural in [[], ["coffee", "coffers"]] {
+            let words = engine.suggestions(context: "would you like coffe", completions: ["coffee", "coffers"],
+                corrections: ["coffee", "co fe", "caffe"], neural: neural, writingLanguage: .english,
+                languageScores: scores, limit: 2)
+            XCTAssertEqual(words, ["coffe", "coffee"])
+        }
+    }
+
+    func testForeignCompletionDoesNotDisplaceBetterCorrections() {
+        let engine = PredictionEngine(multilingual: true)
+        let words = engine.suggestions(context: "I need a minte", completions: ["minteken"],
+            corrections: ["mine", "minute", "minne"], neural: ["minute", "mine"], writingLanguage: .english,
+            languageScores: ["mine": 500, "minute": 500, "minne": 0, "minteken": 0])
+        XCTAssertEqual(words, ["minte", "minute", "mine"])
+    }
+
+    func testLearnedPairSupportsAnExactSplit() {
+        var engine = PredictionEngine(multilingual: true)
+        func suggestions() -> [String] {
+            engine.suggestions(context: "histry", corrections: ["history", "his try"], writingLanguage: .english,
+                languageScores: ["history": 500, "his try": 500], limit: 2)
+        }
+        XCTAssertEqual(suggestions(), ["histry", "history"])
+        for _ in 0..<2 { engine.memory.learn(word: "try", previous: "his") }
+        XCTAssertEqual(suggestions(), ["histry", "his try"])
+    }
+
+    func testTouchEvidenceBreaksCloseTiesWithoutOverridingContext() {
+        let engine = PredictionEngine()
+        func alternatives(_ neural: [String], near: Set<String>) -> [String] {
+            engine.suggestions(context: "a vot", corrections: ["bot", "cot"], neural: neural, nearby: near)
+        }
+        XCTAssertEqual(alternatives([], near: []), ["vot", "bot", "cot"])
+        XCTAssertEqual(alternatives([], near: ["cot"]), ["vot", "cot", "bot"])
+        XCTAssertEqual(alternatives(["bot", "cot"], near: ["cot"]), ["vot", "bot", "cot"])
+        XCTAssertEqual(engine.suggestions(context: "a vot", corrections: ["cot", "bot"],
+            neural: ["bot", "cot"], nearby: ["cot"]), ["vot", "bot", "cot"])
+    }
+
     func testNextWordKeepsModelOrderAndSentenceBoundaries() {
         let predictor = PredictionEngine(multilingual: true)
         XCTAssertEqual(predictor.suggestions(context: "I am on my ", neural: ["phone", "way"], writingLanguage: .english).first, "phone")
@@ -50,7 +92,11 @@ final class KeyboardCoreTests: XCTestCase {
         XCTAssertEqual(predictor.suggestions(context: "thank you, ", writingLanguage: .english),
                        predictor.suggestions(context: "thank you ", writingLanguage: .english))
         var memory = LearningMemory()
-        for _ in 0..<8 { memory.learn(word: "deployment", previous: "the") }
+        for _ in 0..<2 { memory.learn(word: "deployment", previous: "the") }
+        let early = PredictionEngine(memory: memory).suggestions(context: "the ", neural: ["report", "market"])
+        XCTAssertEqual(early.first, "report")
+        XCTAssertTrue(early.contains("deployment"))
+        for _ in 0..<6 { memory.learn(word: "deployment", previous: "the") }
         XCTAssertEqual(PredictionEngine(memory: memory).suggestions(context: "the ").first, "deployment")
         XCTAssertEqual(PredictionEngine(memory: memory).suggestions(context: "the ", neural: ["report", "market"]).first, "deployment")
     }
@@ -344,6 +390,18 @@ final class KeyboardCoreTests: XCTestCase {
         }
     }
 
+    func testStoredCountsStayBoundedBeforeRankingAndLearning() throws {
+        let data = try JSONEncoder().encode(["words": ["sample": Int.max, "other": Int.min],
+                                             "pairs": ["the sample": Int.max]])
+        var memory = try JSONDecoder().decode(LearningMemory.self, from: data)
+        XCTAssertEqual(memory.words["other"], 0)
+        XCTAssertEqual(memory.words["sample"], 1000)
+        XCTAssertEqual(memory.pairs["the sample"], 1000)
+        memory.learn(word: "sample", previous: "the")
+        let engine = PredictionEngine(memory: memory)
+        XCTAssertEqual(engine.suggestions(context: "the ", neural: ["report"]).first, "sample")
+    }
+
     func testLearningChangesPredictionAndStaysSerializable() throws {
         var memory = LearningMemory()
         for _ in 0..<8 { memory.learn(word: "deployment", previous: "the") }
@@ -416,6 +474,16 @@ final class KeyboardCoreTests: XCTestCase {
                 writingLanguage: .german, languageScores: ["xxgerman": 500])
             XCTAssertEqual(values.map { $0.lowercased() }, ["xx", "xxgerman", "xxenglish"])
         }
+    }
+
+    func testLanguageEvidenceIncludesSeedsOutsideTheCompletionList() {
+        let engine = PredictionEngine(multilingual: true)
+        let english = engine.suggestions(context: "ic", completions: ["ice"], neural: ["ich", "ice"],
+                                         writingLanguage: .english, languageScores: ["ice": 500])
+        XCTAssertEqual(english.dropFirst().first, "ice")
+        let german = engine.suggestions(context: "ic", completions: ["ice", "ich"], neural: ["ice", "ich"],
+                                        writingLanguage: .german, languageScores: ["ice": 0, "ich": 0])
+        XCTAssertEqual(german.dropFirst().first, "ich")
     }
 
     func testCompletionOrderBreaksTiesWithoutOverridingLearningOrNeuralScores() {

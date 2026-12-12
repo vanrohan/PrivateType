@@ -68,8 +68,12 @@ final class MultilingualSpelling {
         (language, WordLexicon(bundle: .main, resource: language.code + "Words", subdirectory: "Dictionaries/Western"),
          WordLexicon(bundle: .main, resource: language.code + "Completions", subdirectory: "Dictionaries/Western"))
     }
+    private let availableLanguages: [String]?
+    init(availableLanguages: [String]? = nil) {
+        self.availableLanguages = availableLanguages
+    }
     private lazy var languages: [(String, WritingLanguage)] = {
-        let available = UITextChecker.availableLanguages
+        let available = availableLanguages ?? UITextChecker.availableLanguages
         return [("en_US", WritingLanguage.english), ("de_DE", .german)].compactMap { code, language in
             guard let supported = available.first(where: { $0 == code }) ?? available.first(where: { $0.hasPrefix(String(code.prefix(2))) }),
                   !self.accepts("qzxqzxqz", language: supported) else { return nil }
@@ -101,11 +105,22 @@ final class MultilingualSpelling {
         membershipCache[word] = result
         return result
     }
+    // Usage data can guide language detection and ranking. It cannot confirm spelling.
+    private func predictionLanguages(_ word: String) -> Set<TypingLanguage> {
+        var result = memberships(word)
+        if !languages.contains(where: { $0.1 == .english }) {
+            let vocabulary = Self.englishVocabulary.words
+            let words = vocabulary.count == 0 ? Self.supplementalEnglish.words : vocabulary
+            if words.contains(word) { result.insert(.english) }
+        }
+        return result
+    }
     func rankingScores(_ candidates: [String], language: TypingLanguage) -> [String: Int] {
         var result: [String: Int] = [:]
         for word in candidates.prefix(96) {
             let parts = word.split(separator: " ").map(String.init)
-            result[word.lowercased()] = !parts.isEmpty && parts.allSatisfy { memberships($0).contains(language) } ? 500 : 0
+            let matches = parts.allSatisfy { predictionLanguages($0).contains(language) }
+            result[word.lowercased()] = !parts.isEmpty && matches ? 500 : 0
         }
         return result
     }
@@ -305,7 +320,7 @@ final class MultilingualSpelling {
         let complete = context.last?.isWhitespace == true ? context : String(context.dropLast((TextRules.suggestionToken(before: context) ?? TextRules.token(before: context)).count))
         let recent = String(complete.suffix(512))
         if let cached = languageCache, cached.0 == recent, cached.1 == preference { return cached.2 }
-        var result = LanguageContext.resolve(recent, preference: preference, memberships: memberships)
+        var result = LanguageContext.resolve(recent, preference: preference, memberships: predictionLanguages)
         let tokens = recent.split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "\u{2019}" }).suffix(4).map(String.init)
         if tokens.count >= 2 {
             recognizer.reset()
@@ -313,8 +328,8 @@ final class MultilingualSpelling {
             if let (candidate, confidence) = recognizer.languageHypotheses(withMaximum: 1).first,
                confidence >= 0.6,
                let detected = TypingLanguage.allCases.first(where: { $0.code == candidate.rawValue || ($0 == .norwegian && candidate.rawValue == "no") }),
-               tokens.suffix(2).allSatisfy({ memberships($0).contains(detected) }) {
-                let preferredFits = preference.language == result && tokens.allSatisfy { memberships($0).contains(result) }
+               tokens.suffix(2).allSatisfy({ predictionLanguages($0).contains(detected) }) {
+                let preferredFits = preference.language == result && tokens.allSatisfy { predictionLanguages($0).contains(result) }
                 if !preferredFits { result = detected }
             }
         }

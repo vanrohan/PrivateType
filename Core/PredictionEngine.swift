@@ -70,6 +70,16 @@ public struct LearningMemory: Codable, Equatable {
 
     public init() {}
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        func counts(_ key: CodingKeys, limit: Int) throws -> [String: Int] {
+            let values = try container.decode([String: Int].self, forKey: key)
+            return bounded(values.mapValues { max(0, min(1000, $0)) }, limit: limit)
+        }
+        words = try counts(.words, limit: 256)
+        pairs = try counts(.pairs, limit: 512)
+    }
+
     public mutating func forget(_ word: String) {
         let word = word.lowercased()
         words.removeValue(forKey: word)
@@ -163,6 +173,7 @@ public struct PredictionEngine {
     }
 
     public func suggestions(context: String, completions: [String] = [], corrections: [String] = [], neural: [String] = [],
+                            nearby: Set<String> = [],
                             lowercaseEnglishWords: Set<String> = [], properForms: [String: String] = [:],
                             capitalizationLanguage: KeyboardLanguage? = nil, sentenceStart: Bool? = nil,
                             writingLanguage: TypingLanguage? = nil, languageScores: [String: Int] = [:], limit: Int = 3) -> [String] {
@@ -181,57 +192,77 @@ public struct PredictionEngine {
             candidates.insert(word)
         }
         for word in memory.words.keys where prefix.isEmpty || word.hasPrefix(prefix) { candidates.insert(word) }
-        candidates.formUnion(completions.map { $0.lowercased() }.filter { TextRules.isWord($0) })
-        candidates.formUnion(corrections.filter {
-            TextRules.isWord($0) || TextRules.isSplitCorrection(word: token, candidate: $0)
-        }.map { $0.lowercased() })
-        let closeCorrections = Set(corrections.filter { TextRules.isSuggestionCorrection(word: token, candidate: $0) }.map { $0.lowercased() })
-        let crossLanguageRepair = writingLanguage.map { language in
-            closeCorrections.contains { word in
-                if languageScores[word] == 0 { return true }
-                guard let languages = seedLanguages[word] else { return false }
-                return !languages.contains(language)
-            }
-        } ?? false
+        let completions = completions.filter { TextRules.isWord($0) && $0.lowercased().hasPrefix(prefix) }
+        candidates.formUnion(completions.map { $0.lowercased() })
+        let repairs = corrections.filter { TextRules.isSuggestionCorrection(word: token, candidate: $0) }
+            .map { $0.lowercased() }
+        let closeCorrections = Set(repairs)
+        candidates.formUnion(closeCorrections)
         let neural = neural.filter {
             TextRules.isWord($0) && ($0.lowercased().hasPrefix(prefix) || closeCorrections.contains($0.lowercased()))
         }
         candidates.formUnion(neural.map { $0.lowercased() })
-        if !prefix.isEmpty { candidates.insert(prefix) }
-        // Keep existing word ranks independent from the new split candidates.
-        let correctionRanks = Dictionary([corrections.filter { !$0.contains(" ") }, corrections.filter { $0.contains(" ") }]
-            .flatMap { $0.enumerated().map { ($0.element.lowercased(), 100 - $0.offset) } }, uniquingKeysWith: max)
-        let neuralRanks = Dictionary(neural.enumerated().map { ($0.element.lowercased(), max(0, 2000 - $0.offset * 50)) },
-                                     uniquingKeysWith: max)
-        let completionRanks = Dictionary(completions.enumerated().map { ($0.element.lowercased(), $0.offset) },
-                                         uniquingKeysWith: min)
+        candidates.remove(prefix)
+
+        func ranks(_ list: [String]) -> [String: Int] {
+            Dictionary(list.enumerated().map { ($0.element.lowercased(), $0.offset) }, uniquingKeysWith: min)
+        }
+        let neuralRanks = ranks(neural)
+        let completionRanks = ranks(completions)
+        let repairRanks = ranks(repairs.filter { !$0.contains(" ") })
+        let splitRanks = ranks(repairs.filter { $0.contains(" ") })
+
+        func languageEvidence(_ word: String) -> Int? {
+            let dictionary = languageScores[word]
+            if let writingLanguage, let languages = seedLanguages[word] {
+                return max(dictionary ?? 0, languages.contains(writingLanguage) ? 400 : 0)
+            }
+            if dictionary == 0, memory.words[word] != nil { return nil }
+            return dictionary
+        }
+        let hasLocalPrefix = completionRanks.keys.contains { (languageEvidence($0) ?? 0) > 0 }
+
         func score(_ word: String) -> Int {
             let key = (previous ?? "") + " " + word
-            var languageScore = max(languageScores[word] ?? 0,
-                writingLanguage.map { seedLanguages[word]?.contains($0) == true ? 400 : 0 } ?? 0)
-            if closeCorrections.contains(word) { languageScore /= 5 }
-            var inputScore = 0
-            if !prefix.isEmpty, !closeCorrections.isEmpty, word != prefix {
-                if word.hasPrefix(prefix) {
-                    inputScore = max(0, 480 - (word.count - prefix.count) * 60)
-                } else if closeCorrections.contains(word) {
-                    let plain = word.filter { $0 != "'" && $0 != "\u{2019}" }
-                    inputScore = plain == prefix ? 1200 :
-                        (TextRules.distance(prefix, word) == 1 ? 700 : 300) + (words[word] != nil ? 400 : 0)
-                }
-            }
+            let membership = languageEvidence(word)
+            let languageScore = membership ?? 0
+            let pairCount = pairs[key] ?? 0
+            let tripleCount = triples[triplePrefix + word] ?? 0
+            let learnedCount = memory.pairs[key] ?? 0
             if prefix.isEmpty, !neural.isEmpty {
-                let rank = neural.firstIndex(where: { $0.lowercased() == word })
-                let modelScore = rank.map { 10_000 - $0 * 200 } ?? 0
-                let learnedCount = memory.pairs[key] ?? 0
-                let learnedScore = learnedCount >= 2 ? 10_000 + min(1000, learnedCount * 100) : learnedCount * 100
-                return modelScore + min(150, (pairs[key] ?? 0) * 25 + (triples[triplePrefix + word] ?? 0) * 50) +
-                    learnedScore + languageScore
+                // Repeated pairs gain weight gradually. A single use cannot replace the top prediction.
+                let modelScore = neuralRanks[word].map { 1200 / ($0 + 1) } ?? 0
+                let learnedScore = min(1600, learnedCount * 200)
+                return modelScore + min(150, pairCount * 25 + tripleCount * 50) + learnedScore + languageScore / 5
             }
-            return (words[word] ?? 0) + (pairs[key] ?? 0) * 50 + (triples[triplePrefix + word] ?? 0) * 300 +
-                (memory.words[word] ?? 0) * 10 + (memory.pairs[key] ?? 0) * 100 +
-                (correctionRanks[word] ?? 0) * 10 + (crossLanguageRepair && closeCorrections.contains(word) ? (neuralRanks[word] ?? 0) / 10 : neuralRanks[word] ?? 0) +
-                (word == prefix ? 200 : 0) + languageScore + inputScore
+            let phraseScore = min(400, pairCount * 50 + tripleCount * 300)
+            let learnedScore = min(120, (memory.words[word] ?? 0) * 10) + min(500, learnedCount * 100)
+            let contextScore = phraseScore + learnedScore + (words[word] ?? 0)
+            if prefix.isEmpty { return contextScore + languageScore }
+
+            // Compare all input paths on the same scale. Count a prefix match only once.
+            if let rank = splitRanks[word] {
+                let exact = word.replacingOccurrences(of: " ", with: "") == prefix
+                let phrase = pairs[word] != nil ? 600 : min(400, (memory.pairs[word] ?? 0) * 150)
+                return contextScore + (exact ? 600 + phrase : 250) - rank * 10
+            }
+            let modelScore = neuralRanks[word].map { 300 / ($0 + 1) } ?? 0
+            let common = words[word] != nil ? 80 : 0
+            if word.hasPrefix(prefix) {
+                let rank = completionRanks[word] ?? 12
+                let lengthCost = min(120, (word.count - prefix.count - 1) * 10)
+                let languageFit = membership == 0 ? -150 : languageScore / 5
+                return contextScore + modelScore + common + languageFit + 820 - lengthCost - min(120, rank * 10)
+            }
+            // A model without preceding words supplies no sentence evidence for a typo.
+            let evidence = contextScore + (previous == nil ? 0 : modelScore) + max(languageScore / 5, common)
+            let plain = word.filter { $0 != "'" && $0 != "\u{2019}" }
+            if plain == prefix { return evidence + 1500 }
+            let editScore = TextRules.distance(prefix, word) == 1 ? 700 : 300
+            let touchScore = nearby.contains(word) ? 100 : 0
+            // Avoid dropping letters from a short prefix that still has local completions.
+            let deletionCost = hasLocalPrefix && prefix.count <= 5 && word.count < prefix.count ? 150 : 0
+            return evidence + editScore + common + touchScore - deletionCost - (repairRanks[word] ?? 0) * 10
         }
         let scores = Dictionary(uniqueKeysWithValues: candidates.map { ($0, score($0)) })
         var ranked = candidates.sorted {
@@ -241,30 +272,16 @@ public struct PredictionEngine {
             return leftRank == rightRank ? $0 < $1 : leftRank < rightRank
         }
         if !prefix.isEmpty {
-            ranked.removeAll { $0 == prefix }
-            // Keep both input paths. Give exact apostrophe repairs the first alternative slot.
-            let completion = ranked.first(where: { $0.hasPrefix(prefix) })
-            let apostropheRepair = ranked.first { word in
-                closeCorrections.contains(word) && word.filter { $0 != "'" && $0 != "\u{2019}" } == prefix
+            // Offer a different input path when its score is close to the second alternative.
+            if let first = ranked.first, ranked.count > 2 {
+                let other = first.hasPrefix(prefix) ?
+                    ranked.first { !$0.hasPrefix(prefix) && closeCorrections.contains($0) } :
+                    ranked.first { $0.hasPrefix(prefix) && languageEvidence($0) != 0 }
+                if let other, let index = ranked.firstIndex(of: other), index > 1,
+                   scores[other, default: 0] + 100 >= scores[ranked[1], default: 0] {
+                    ranked.insert(ranked.remove(at: index), at: 1)
+                }
             }
-            let exactSplit = corrections.first { TextRules.isSplitCorrection(word: token, candidate: $0) &&
-                $0.replacingOccurrences(of: " ", with: "").lowercased() == prefix }?.lowercased()
-            let singleRepair = ranked.first { closeCorrections.contains($0) && !$0.contains(" ") && !$0.hasPrefix(prefix) }
-            let splitRepair = corrections.first { TextRules.isSplitCorrection(word: token, candidate: $0) }?.lowercased()
-            let preferredSplit = exactSplit.flatMap { phrase -> String? in
-                // Keep a common whole-word repair ahead of an unsupported split.
-                if let singleRepair, words[singleRepair] != nil, pairs[phrase] == nil { return nil }
-                return phrase
-            }
-            let correction = apostropheRepair ?? preferredSplit ?? singleRepair ?? splitRepair
-            var alternatives = ranked.filter { $0 == completion || $0 == correction }
-            // Keep a repair that preserves all letters visible in a narrow row.
-            if let boundaryRepair = apostropheRepair ?? preferredSplit ?? (singleRepair == nil ? splitRepair : nil) {
-                alternatives.removeAll { $0 == boundaryRepair }
-                alternatives.insert(boundaryRepair, at: 0)
-            }
-            ranked.removeAll { alternatives.contains($0) }
-            ranked.insert(contentsOf: alternatives, at: 0)
             ranked.insert(prefix, at: 0)
         }
         let language = capitalizationLanguage ?? self.language

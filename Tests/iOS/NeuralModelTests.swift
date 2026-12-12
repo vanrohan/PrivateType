@@ -66,6 +66,13 @@ final class NeuralModelTests: XCTestCase {
         XCTAssertTrue((food + pet).allSatisfy { $0.lowercased().hasPrefix("qat") || candidates.contains($0) })
         XCTAssertLessThan(try XCTUnwrap(food.firstIndex(of: "eat")), try XCTUnwrap(food.firstIndex(of: "cat")))
         XCTAssertLessThan(try XCTUnwrap(pet.firstIndex(of: "cat")), try XCTUnwrap(pet.firstIndex(of: "eat")))
+        let engine = PredictionEngine(multilingual: true)
+        for (context, neural, expected) in [("what would you like to qat", food, "eat"),
+                                             ("the mouse ran away from the qat", pet, "cat")] {
+            let words = engine.suggestions(context: context, corrections: candidates + ["gat"], neural: neural,
+                writingLanguage: .english, languageScores: ["eat": 500, "cat": 500, "hat": 500, "gat": 0], limit: 2)
+            XCTAssertEqual(words, ["qat", expected], neural.description)
+        }
         XCTAssertTrue(try model.words(context: "only seeing AI generated", prefix: "atuff", candidates: ["stuff"]).contains("stuff"))
         let contractions = try model.words(context: "", prefix: "Its", candidates: ["it's", "itself", "itse"])
         let visible = PredictionEngine(multilingual: true).suggestions(context: "Its", completions: ["itself", "itse"],

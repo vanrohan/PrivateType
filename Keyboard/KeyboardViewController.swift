@@ -1060,39 +1060,34 @@ final class KeyboardViewController: UIInputViewController {
         let token = TextRules.prefix(before: context)
         let currentContext = context
         let writingLanguage = spelling.writingLanguage(in: currentContext, preference: storage.preferredLanguage)
-        let completions = allowsPredictions ? spelling.completions(token, language: writingLanguage) : []
+        let completions = allowsPredictions ? Array(spelling.completions(token, language: writingLanguage).prefix(24)) : []
         let correctionWords = Array(corrections(for: token, manual: true).prefix(24))
-        let capitalization: KeyboardLanguage = writingLanguage == .german ? .german : .english
-        let sentenceStart = automaticCapitalization
-        let currentNeural = neuralContext == currentContext ? neuralWords : []
-        let languageScores = spelling.rankingScores(Array(completions.prefix(24)) + correctionWords + currentNeural,
-                                                   language: writingLanguage)
-        let suggestions = allowsPredictions ? predictor.suggestions(context: currentContext,
-            completions: Array(completions.prefix(24)), corrections: correctionWords,
-            neural: currentNeural,
-            lowercaseEnglishWords: Self.lowercaseEnglishWords, properForms: isPrivateTyping ? [:] : properForms,
-            capitalizationLanguage: capitalization, sentenceStart: sentenceStart,
-            writingLanguage: writingLanguage, languageScores: languageScores, limit: 4) : []
-        showSuggestions(suggestions)
+        func showRankedSuggestions(_ controller: KeyboardViewController, neural: [String]) {
+            guard controller.allowsPredictions else { controller.showSuggestions([]); return }
+            let nearby = controller.storage.usesPersonalization && controller.allowsWords ?
+                controller.plane.nearbyCorrections(token: token, hits: controller.hits, candidates: correctionWords) : []
+            let languageScores = controller.spelling.rankingScores(completions + correctionWords + neural, language: writingLanguage)
+            controller.showSuggestions(controller.predictor.suggestions(context: currentContext,
+                completions: completions, corrections: correctionWords, neural: neural, nearby: nearby,
+                lowercaseEnglishWords: Self.lowercaseEnglishWords, properForms: controller.isPrivateTyping ? [:] : controller.properForms,
+                capitalizationLanguage: writingLanguage == .german ? .german : .english,
+                sentenceStart: controller.automaticCapitalization,
+                writingLanguage: writingLanguage, languageScores: languageScores, limit: 4))
+        }
+        showRankedSuggestions(self, neural: neuralContext == currentContext ? neuralWords : [])
         let neuralLanguage = writingLanguage.neuralLanguage.flatMap { neuralService.supports($0) ? $0 : nil }
         if storage.neuralPrediction, !neuralSuspended, allowsPredictions,
            let currentLanguage = neuralLanguage, TextRules.suggestionToken(before: currentContext) != nil {
             let requestDocument = hostState.document
             neuralService.request(context: currentContext, language: currentLanguage,
-                                  candidates: correctionWords + Array(completions.prefix(24))) { [weak self] result in
+                                  candidates: correctionWords + completions) { [weak self] result in
                 guard let self, self.context == currentContext,
                       self.storage.neuralPrediction, self.allowsPredictions, !self.isShowingEmoji, !self.isShowingSettings, !self.isShowingWordOptions,
                       self.hostState.document == requestDocument else { return }
                 self.neuralContext = currentContext
                 self.neuralWords = result.words.filter { self.spelling.isKnown($0) || correctionWords.contains($0) }
                 self.neuralEngine = result.engine
-                let scores = self.spelling.rankingScores(Array(completions.prefix(24)) + correctionWords + self.neuralWords,
-                                                        language: writingLanguage)
-                self.showSuggestions(self.predictor.suggestions(context: currentContext, completions: Array(completions.prefix(24)),
-                    corrections: correctionWords, neural: self.neuralWords,
-                    lowercaseEnglishWords: Self.lowercaseEnglishWords, properForms: self.isPrivateTyping ? [:] : self.properForms,
-                    capitalizationLanguage: capitalization, sentenceStart: self.automaticCapitalization,
-                    writingLanguage: writingLanguage, languageScores: scores, limit: 4))
+                showRankedSuggestions(self, neural: self.neuralWords)
             }
         } else {
             neuralService.clear()
